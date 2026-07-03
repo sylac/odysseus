@@ -13,6 +13,58 @@ import asyncio
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
+# ── anyio cancel-scope workaround (known bug with Python ≥3.13 + anyio 4) ──
+# mcp.client.stdio uses an internal anyio.TaskGroup that can't survive
+# cross-task cancellation during async-generator cleanup, raising:
+#   RuntimeError: Attempted to exit cancel scope in a different task
+# than it was entered in
+# This is harmless — it only happens during GC collection of generators
+# that are already being torn down.  We filter it at the event-loop level
+# to prevent spurious process crashes.
+# `None` is a legitimate return of loop.get_exception_handler() (the asyncio
+# default), so we track "have we installed yet" with a separate flag rather
+# than overloading the stored original.
+_ORIGINAL_EXCEPTION_HANDLER = None
+_HANDLER_INSTALLED = False
+
+
+def _odysseus_exception_handler(loop, context):
+    exc = context.get("exception", None)
+    # If it's the known anyio cancel-scope bug from generator cleanup, ignore it.
+    if exc is not None and isinstance(exc, RuntimeError) and (
+        "cancel scope in a different task" in str(exc)
+        or "Attempted to exit cancel scope" in str(exc)
+    ):
+        logging.getLogger("app.anyio_workaround").debug(
+            "Suppressed known anyio cancel-scope RuntimeError (harmless GC race)"
+        )
+        return
+    # Fall back to the original handler (or default asyncio handler)
+    if _ORIGINAL_EXCEPTION_HANDLER is not None:
+        _ORIGINAL_EXCEPTION_HANDLER(loop, context)
+    else:
+        loop.default_exception_handler(context)
+
+
+def _install_anyio_workaround(loop) -> None:
+    """Install the cancel-scope exception filter on ``loop``, idempotently.
+
+    Safe to call more than once and across multiple lifespans on the same
+    process: it never captures our own handler as the "original" (which would
+    recurse), and it preserves any handler installed after ours.
+    """
+    global _ORIGINAL_EXCEPTION_HANDLER, _HANDLER_INSTALLED
+    current = loop.get_exception_handler()
+    if current is _odysseus_exception_handler:
+        return
+    if not _HANDLER_INSTALLED:
+        _ORIGINAL_EXCEPTION_HANDLER = current  # may legitimately be None
+        _HANDLER_INSTALLED = True
+    else:
+        # Someone installed their own handler after ours — keep it in the chain.
+        _ORIGINAL_EXCEPTION_HANDLER = current
+    loop.set_exception_handler(_odysseus_exception_handler)
+
 
 def register_static_mime_types() -> None:
     """Force stable JS module MIME types across platforms.
@@ -926,6 +978,8 @@ async def runtime_info() -> Dict[str, object]:
 async def _lifespan(app):
     """Modern lifespan context manager replacing deprecated @app.on_event."""
     # ── STARTUP ──
+    # Install the anyio cancel-scope workaround on the serving loop.
+    _install_anyio_workaround(asyncio.get_running_loop())
     await _startup_event()
     yield
     # ── SHUTDOWN ──
